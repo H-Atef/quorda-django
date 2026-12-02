@@ -28,7 +28,7 @@ Quorda is a priority-driven food ordering and kitchen queue management backend s
     - [3.2.2 Pure Algorithm Computational Cost](#322-pure-algorithm-computational-cost)
   - [3.3 Concurrent Load Testing (Locust)](#33-concurrent-load-testing-locust)
   - [3.4 Benchmark on PostgreSQL 16](#34-benchmark-on-postgresql-16)
-  - [3.5 Production Feasibility and MVP Conclusion](#36-production-feasibility-and-mvp-conclusion)
+  - [3.5 Production Feasibility and MVP Conclusion](#35-production-feasibility-and-mvp-conclusion)
 - [4. Table of Endpoints and Functionalities](#4-table-of-endpoints-and-functionalities)
   - [4.1 Authentication and Account Management](#41-authentication-and-account-management)
   - [4.2 Restaurant Profiles and Staff Operations](#42-restaurant-profiles-and-staff-operations)
@@ -48,7 +48,7 @@ Quorda is a priority-driven food ordering and kitchen queue management backend s
 ## 1. Overview and Project Aim
 
 ### 1.1 Problem Statement
- kitchens operate in high-pressure, time-sensitive environments. Traditional order fulfillment workflows rely primarily on two paradigms:
+Kitchens operate in high-pressure, time-sensitive environments. Traditional order fulfillment workflows rely primarily on two paradigms:
 
 1. **Strict First-In, First-Out (FIFO):** Kitchens prepare tickets in the exact chronological sequence in which orders are submitted. Under FIFO, a high-complexity order requiring 25 minutes of preparation can stall low-complexity orders (such as single beverages, sides, or quick snacks), leading to artificial bottlenecks and inflated wait times across the floor.
 2. **Naked-Eye Triage:** Kitchen staff visually scan paper receipts or display tickets, attempting to mentally group similar items and estimate preparation times. This approach is prone to cognitive fatigue, human bias, skipped tickets, and inconsistent service levels during peak operational rushes.
@@ -70,6 +70,7 @@ The Quorda backend provides dedicated query mechanisms that support specialized 
 3. **Simple Orders Fast-Track:** Isolated view displaying small, high-throughput orders (e.g., drinks, single pastries, cold appetizers) that can be cleared immediately without disrupting cooking stations.
 4. **VIP and Escalated Orders:** Flagged tickets requiring immediate kitchen intervention, processed chronologically ahead of standard batch pools.
 5. **Universal Filtered Orders Workspace:** Configurable administrative interface supporting multi-parameter filtering (status, dining mode, custom sorting) for floor managers and dispatchers.
+6. **Grouped Items View:** Order items grouped across the selected batch window (controlled by `batch_limit`).
 
 ### 1.4 Repository and Development Scope
 
@@ -204,7 +205,7 @@ Tickets requiring immediate intervention can be marked with `special_flag = True
 
 ### 2.3 Architectural Challenges and Solutions
 
-- **N+1 Query Elimination:** Nested order items, menu items, and categories are retrieved using an optimized prefetch strategy, locking read overhead to a constant 3 SQL queries regardless of order volume.
+- **N+1 Query Elimination:** Nested order items, menu items, and categories are retrieved using an optimized prefetch strategy, keeping read overhead constant at 2 to 3 SQL queries regardless of order volume (verified in the latest benchmark across 100 to 2,000 orders).
 - **Concurrent Batch Serialization:** High-frequency order creation and rebalance operations are serialized safely using PostgreSQL row-level locks on `RestaurantProfile`.
 - **Database-Level Sorting & Pagination:** Priority sorting and batch boundaries are executed directly via database indexes and lazy querysets, ensuring memory efficiency during high-volume periods.
 
@@ -220,38 +221,86 @@ The test suite covers models, serializers, service layers, batch rebalancing, si
 
 - `test_priority_calculator.py`: Verifies mathematical boundary conditions ($[0.0, 1.0]$), weight changes, zero-item handling, and sensitivity to preparation time and quantity.
 - `test_order_sorter.py`: Validates batch assignment logic, prevention of backward batch sliding, and sort tuple keys.
-
 - `test_simple_order_detector.py`: Validates ORM aggregation filters against varying quantity thresholds and category priorities.
 - `test_customer_order_service.py` & `test_customer_views.py`: Validates delivery order creation, customer ownership checks, and cancellation state machines.
 
 ### 3.2 In-Process API Performance Benchmark
 
-The benchmark harness (`perf/benchmark_api.py`) tests 25 endpoints (16 read, 9 write) across database sizes of 100, 500, 1,000, and 2,000 orders using isolated SQLite instances to evaluate query growth, N+1 patterns, and p95 latency.
+The benchmark harness (`perf/benchmark_api.py`) tests **26 endpoints (17 read, 9 write)** across database sizes of 100, 500, 1,000, and 2,000 orders using isolated SQLite instances to evaluate query growth, N+1 patterns, and p95 latency. Orders are seeded cumulatively, and at each stage every endpoint is called repeatedly to record the 95th-percentile latency, SQL query count, and response size.
+
+- **p95 growth** is the 2,000-order p95 divided by the 100-order p95.
+- An endpoint is flagged as **N+1** when its query count still grows between the two largest sizes.
+- The ranking engine is benchmarked separately, with no database or serialization, at 1,000 / 10,000 / 50,000 orders.
 
 #### 3.2.1 Scaling and Latency Results
 
-Benchmark metrics from `Quorda_API_Performance_Benchmark_Report.pdf`:
+Benchmark metrics from `Quorda_API_Performance_Benchmark_Report.pdf` (p95 latency per number of seeded orders):
 
-| Endpoint | Type | 100 Orders (p95) | 500 Orders (p95) | 1,000 Orders (p95) | 2,000 Orders (p95) | SQL Queries | Growth Ratio |
-|---|---|---|---|---|---|---|---|
-| **GET indoor normal windowed** | Read | 84.3 ms | 56.0 ms | 52.3 ms | 39.0 ms | 3 | x0.5 |
-| **GET outdoor normal windowed** | Read | 60.0 ms | 47.7 ms | 146.5 ms | 37.9 ms | 3 | x0.6 |
-| **GET vip** | Read | 34.8 ms | 28.4 ms | 32.6 ms | 8.3 ms | 1 - 3 | x0.2 |
-| **GET simple** | Read | 107.0 ms | 55.9 ms | 116.3 ms | 46.2 ms | 3 | x0.4 |
-| **GET filtered** | Read | 80.2 ms | 70.3 ms | 87.0 ms | 69.1 ms | 3 | x0.9 |
-| **GET orders (list)** | Read | 41.9 ms | 66.8 ms | 65.8 ms | 43.3 ms | 3 | x1.0 |
-| **GET batch summary** | Read | 6.3 ms | 5.7 ms | 18.4 ms | 19.7 ms | 1 | x3.1 |
-| **GET customer orders** | Read | 26.1 ms | 16.8 ms | 20.6 ms | 36.7 ms | 3 | x1.4 |
-| **POST create order (dine-in)** | Write | 41.9 ms | 45.6 ms | 89.3 ms | 52.7 ms | 12 | x1.3 |
-| **POST place delivery order** | Write | 60.9 ms | 85.8 ms | 68.4 ms | 54.3 ms | 13 | x0.9 |
-| **POST add order item** | Write | 62.6 ms | 57.1 ms | 61.6 ms | 36.6 ms | 8 | x0.6 |
-| **POST batch rebalance** | Write | 99.6 ms | 66.6 ms | 142.5 ms | 162.0 ms | 6 | x1.6 |
-| **POST batch reset** | Write | 14.8 ms | 14.2 ms | 17.6 ms | 38.4 ms | 4 | x2.6 |
+**Summary**
 
-Key Findings:
-- **Zero N+1 Queries:** Read query counts stay constant (1 to 3 queries) across all data scales.
-- **Latency Stability:** 24 of 25 endpoints remain under 70 ms p95 at 2,000 orders. Order creation maintains a constant ~31 ms p50.
-- **Operational Hotspot:** `POST batch rebalance` scales to 162.0 ms at 2,000 orders due to payload serialization (growing from 0.9 KB to 8.4 KB) while queries remain flat at 6.
+| Metric | Result |
+|---|---|
+| **N+1 patterns found** | 0 |
+| **Endpoints under 70 ms p95 at 2,000 orders** | 22 of 26 |
+| **Endpoints above 100 ms p95 at 2,000 orders** | 4 (GET orders list 156.6 ms, GET simple 154.1 ms, POST batch rebalance 114.5 ms, GET filtered 106.2 ms) |
+| **New GET grouped items endpoint** | 2 SQL queries, 21-23 KB payload at every size |
+| **Only steady grower** | POST batch rebalance (22.7 ms to 114.5 ms) |
+
+**Read endpoints (GET)**
+
+| Endpoint | 100 Orders | 500 Orders | 1,000 Orders | 2,000 Orders | SQL Queries | Growth Ratio |
+|---|---|---|---|---|---|---|
+| **GET indoor normal windowed** | 39.1 ms | 37.1 ms | 54.5 ms | 59.2 ms | 3 | x1.5 |
+| **GET outdoor normal windowed** | 68.3 ms | 36.8 ms | 72.8 ms | 43.8 ms | 3 | x0.6 |
+| **GET vip** | 10.9 ms | 27.6 ms | 30.9 ms | 22.5 ms | 1 / 3 | x2.1 |
+| **GET simple** | 37.6 ms | 86.2 ms | 63.3 ms | 154.1 ms | 3 | x4.1 |
+| **GET grouped items** (new) | 107.4 ms | 96.6 ms | 56.4 ms | 61.5 ms | 2 | x0.6 |
+| **GET filtered** | 40.8 ms | 66.3 ms | 105.6 ms | 106.2 ms | 3 | x2.6 |
+| **GET orders (list)** | 69.3 ms | 41.2 ms | 55.2 ms | 156.6 ms | 3 | x2.3 |
+| **GET batch summary** | 6.0 ms | 5.3 ms | 6.4 ms | 7.8 ms | 1 | x1.3 |
+| **GET customer orders** | 35.1 ms | 20.4 ms | 23.5 ms | 20.5 ms | 3 | x0.6 |
+| **GET restaurant list** | 7.8 ms | 8.9 ms | 7.9 ms | 7.7 ms | 2 | x1.0 |
+| **GET restaurant categories** | 7.6 ms | 7.9 ms | 7.8 ms | 8.4 ms | 2 | x1.1 |
+| **GET restaurant menu items** | 16.6 ms | 14.8 ms | 13.5 ms | 16.7 ms | 3 | x1.0 |
+| **GET restaurant criteria** | 2.2 ms | 6.3 ms | 2.3 ms | 2.4 ms | 0 | x1.1 |
+| **GET restaurant shifts** | 9.1 ms | 7.4 ms | 10.1 ms | 11.1 ms | 2 | x1.2 |
+| **GET order detail** | 17.9 ms | 14.6 ms | 21.0 ms | 27.4 ms | 2 | x1.5 |
+| **GET order items** | 18.1 ms | 18.8 ms | 35.2 ms | 33.0 ms | 3 | x1.8 |
+| **GET restaurant detail** | 5.6 ms | 5.5 ms | 6.6 ms | 5.3 ms | 1 | x0.9 |
+
+**Write endpoints (POST)**
+
+| Endpoint | 100 Orders | 500 Orders | 1,000 Orders | 2,000 Orders | SQL Queries | Growth Ratio |
+|---|---|---|---|---|---|---|
+| **POST create order (dine-in)** | 54.2 ms | 67.2 ms | 37.7 ms | 49.8 ms | 12 | x0.9 |
+| **POST add order item** | 39.5 ms | 35.3 ms | 42.3 ms | 67.5 ms | 8 | x1.7 |
+| **POST place delivery order** | 52.5 ms | 67.2 ms | 50.2 ms | 63.3 ms | 13 | x1.2 |
+| **POST batch rebalance** | 22.7 ms | 61.9 ms | 101.9 ms | 114.5 ms | 6 | x5.0 |
+| **POST batch reset** | 16.5 ms | 15.7 ms | 13.7 ms | 52.9 ms | 4 | x3.2 |
+| **POST create category** | 7.8 ms | 8.5 ms | 7.5 ms | 7.7 ms | 1 | x1.0 |
+| **POST create menu item** | 13.8 ms | 14.9 ms | 10.5 ms | 10.5 ms | 2 | x0.8 |
+| **POST create criteria** | 24.3 ms | 25.8 ms | 15.0 ms | 20.4 ms | 4 | x0.8 |
+| **POST create shift** | 76.1 ms | 128.2 ms | 21.5 ms | 23.8 ms | 5 | x0.3 |
+
+**Order creation detail** (`POST /api/v1/orders/`, including priority scoring and batch assignment):
+
+| Existing Orders | p50 | p95 | SQL Queries |
+|---|---|---|---|
+| 100 | 33.0 ms | 92.3 ms | 12 |
+| 500 | 36.1 ms | 96.2 ms | 12 |
+| 1,000 | 29.2 ms | 34.1 ms | 12 |
+| 2,000 | 44.2 ms | 66.9 ms | 12 |
+
+**Key Findings:**
+- **Zero N+1 Queries:** Query counts and payload sizes stay constant across all four data sizes, so there is no sign of unbounded result sets. `GET vip` varies (1, 3, 3, 1 queries) only because its page is empty at 100 and 2,000 orders and populated at 500 and 1,000, so its columns are not directly comparable.
+- **New Grouped Items Endpoint:** Uses 2 SQL queries (no `COUNT` query, since the page is built in memory) and returns 21-23 KB at every size. Its p95 settles at 56.4 ms and 61.5 ms at 1,000 and 2,000 orders, in line with `GET indoor normal windowed` (59.2 ms). The higher 100 and 500 order values (107.4 / 96.6 ms) reflect first-stage warm-up. Because it loads every order of the selected batches before paging, its cost follows `batch_limit`, not database size. Only the default windowed mode was measured; `windowed=false` and very large `batch_limit` values have not yet been benchmarked.
+- **Operational Hotspot:** `POST batch rebalance` is the one confirmed hotspot. Its p95 rises at every stage (22.7, 61.9, 101.9, 114.5 ms) while queries stay flat at 6 and the response payload grows from 0.9 KB to 8.4 KB. The extra time is most likely Python-side serialization of the full before/after batch summary rather than SQL; trimming the response to counts is the obvious first fix. The rebalance endpoint does not re-score orders, so its cost is not ranking maths.
+- **Batch Reset Step:** `POST batch reset` stays at 13.7 to 16.5 ms up to 1,000 orders, then jumps to 52.9 ms at 2,000 (also seen in the previous run: 38.4 ms) with 4 queries and a constant 0.1 KB payload. A plausible cause is that reset rewrites every completed or cancelled order; this has not been verified.
+- **Order Creation Is Stable:** 12 queries at every size (13 for delivery, 8 for add-item) with a p50 of 29 to 44 ms and no clear upward trend in p95. The constant query count is not a scaling issue, but fewer round-trips (`select_related` / `prefetch_related`, bulk operations) would lower latency under concurrent load.
+- **Likely Noise on Three Reads:** `GET orders (list)` (156.6 ms), `GET simple` (154.1 ms) and `GET filtered` (106.2 ms) cross 100 ms at 2,000 orders with unchanged query counts and payloads, so they most likely reflect run-to-run noise rather than a regression. This run was noticeably noisier than the previous one; a repeat run on an idle machine would confirm it.
+- **Fast Supporting Endpoints:** Restaurant and menu endpoints are flat and under 17 ms at 2,000 orders. `GET order detail` and `GET order items` rise slightly (17.9 to 27.4 ms and 18.1 to 33.0 ms) with 2 to 3 queries and payloads under 1.5 KB.
+- **Batch Summary Recovered:** `GET batch summary` is now flat at 5.3 to 7.8 ms (x1.3), against x3.1 in the previous run.
+- **Isolated Spike:** `POST create shift` reads 128.2 ms at 500 orders but 21.5 to 23.8 ms at 1,000 and 2,000, with constant queries (5) and payload (0.2 KB).
 
 #### 3.2.2 Pure Algorithm Computational Cost
 
@@ -259,11 +308,15 @@ In-memory benchmark of scoring and batch sorting without database or network ove
 
 | Orders Processed | Total Scoring Time | Time Per Order | Batch Sorting Time |
 |---|---|---|---|
-| **1,000 Orders** | 8.2 ms | ~8.2 microseconds | 1.2 ms |
-| **10,000 Orders** | 91.3 ms | ~9.1 microseconds | 14.9 ms |
-| **50,000 Orders** | 456.9 ms | ~9.1 microseconds | 71.1 ms |
+| **1,000 Orders** | 10.3 ms | ~10.3 microseconds | 75.6 ms |
+| **10,000 Orders** | 116.6 ms | ~11.7 microseconds | 16.6 ms |
+| **50,000 Orders** | 829.9 ms | ~16.6 microseconds | 204.6 ms |
 
-The scoring engine scales linearly at ~9 microseconds per order ($O(n)$), and batch sorting 50,000 orders requires only 71.1 ms ($O(n \log n)$), confirming that the algorithmic layer adds negligible computational cost.
+- **Scoring is linear** ($O(n)$) at roughly 10 to 17 microseconds per order, with a mild upward drift in per-order cost. Scoring 50,000 orders takes about 0.83 s. This is 1.3 to 1.8 times the cost of the previous run (8.2 to 9.1 microseconds), which fits the extra noise seen elsewhere in this run.
+- **Batch sorting is not a clean curve.** The 1,000-order value (75.6 ms) is larger than the 10,000-order value (16.6 ms), which looks like first-call warm-up (1.2 ms in the previous run). From 10,000 to 50,000 orders it grows 12x for 5x the orders, where $O(n \log n)$ would predict about 6x, so treat it as noisy.
+- **Ranking is not the bottleneck.** At 2,000 orders scoring costs about 23 ms (estimated from 11.7 microseconds per order), and the rebalance endpoint does not re-score orders at all, so its 115 ms is not ranking maths.
+
+> **Caveat:** Numbers come from a single local run on a development machine and include local database and OS scheduling noise. Use relative trends and query counts rather than absolute values when planning capacity.
 
 ### 3.3 Concurrent Load Testing (Locust)
 
@@ -284,14 +337,18 @@ Both test runs maintained a 0% failure rate under sustained load. Elevated p95/m
 
 ### 3.4 Benchmark on PostgreSQL 16
 
-The same harness was run against PostgreSQL 16. With 2,000 orders in the database, 23 of 25 endpoints have a p95 under 30 ms and 24 of 25 under 50 ms; the slowest is `POST batch rebalance` (p95 about 82 ms, median 22 ms). No endpoint issues N+1 queries: reads use at most 3 SQL queries at every data size. All 325 tests also pass on PostgreSQL, and CI runs them there.
+The same harness was run against PostgreSQL 16 (earlier 25-endpoint run, before the grouped items endpoint was added). With 2,000 orders in the database, 23 of 25 endpoints have a p95 under 30 ms and 24 of 25 under 50 ms; the slowest is `POST batch rebalance` (p95 about 82 ms, median 22 ms). No endpoint issues N+1 queries: reads use at most 3 SQL queries at every data size. All 325 tests also pass on PostgreSQL, and CI runs them there.
 
 ### 3.5 Production Feasibility and MVP Conclusion
 
 The test results show that Quorda works well as an MVP for small to medium kitchens:
+- **No N+1 Patterns:** Query counts stay constant as data grows from 100 to 2,000 orders across all 26 endpoints, and 22 of 26 endpoints stay under 70 ms p95 at 2,000 orders (SQLite, single local run).
 - **Reliable Under Load:** The system handled concurrent traffic without dropping or failing any requests.
+- **Stable Core Write Path:** Order creation uses a constant 12 queries with a p50 of 29 to 44 ms at every data size.
+- **Negligible Ranking Cost:** The ranking engine scales linearly at 10 to 17 microseconds per order (about 0.83 s for 50,000 orders), so the algorithmic layer is not a bottleneck.
 - **Good Fit for Small and Medium Kitchens:** The performance is well suited for kitchens handling 500 to 2,000 active orders per service without database slowdowns.
-- **Testing Improvements:** The current tests give a solid early evaluation, but the testing techniques and tools can be improved in future stages (such as testing on dedicated production servers instead of local runs) to get more accurate and realistic results.
+- **Known Follow-ups:** `POST batch rebalance` is the one confirmed hotspot (22.7 to 114.5 ms as its payload grows), and `POST batch reset` repeats a jump at 2,000 orders. Trimming the rebalance response to counts and investigating reset's write cost are the first optimizations. The grouped items endpoint still needs benchmarking with `windowed=false` and large `batch_limit` values.
+- **Testing Improvements:** The current tests give a solid early evaluation, but this run was noticeably noisier than the previous one. Repeating runs on an idle machine and testing on dedicated production servers instead of local runs will give more accurate and realistic results.
 - **Next Scaling Steps:** As the system grows, adding background task workers (such as Celery and Redis) to handle batch rebalancing and using database connection pooling will help support bigger kitchen workloads smoothly.
 
 ---
@@ -386,6 +443,7 @@ All endpoints are versioned under the `/api/v1/` prefix.
 | `GET` | `/api/v1/orders/vip/` | Staff/Owner | Dedicated windowed queue for VIP-flagged tickets (sorted chronologically) |
 | `GET` | `/api/v1/orders/simple/` | Staff/Owner | Fast-track order list matching defined simple-order criteria |
 | `GET` | `/api/v1/orders/filtered/` | Staff/Owner | Universal query endpoint supporting combinations of status, scope, and dining mode |
+| `GET` | `/api/v1/orders/items/grouped/` | Staff/Owner | Prep list: groups identical menu items across queued orders and tags each group with the orders that need it (queue position, batch, VIP flag, channel, quantity). Read-only view; never changes batches, scores or order |
 | `GET` | `/api/v1/orders/<uuid:pk>/` | Staff/Owner | Retrieve detailed ticket info, lines, prep time, and calculated priority score |
 | `PUT` | `/api/v1/orders/<uuid:pk>/` | Staff/Owner | Full update of an editable (pending) order ticket |
 | `PATCH` | `/api/v1/orders/<uuid:pk>/` | Staff/Owner | Partial update of an order (e.g., mark status as `done` or `cancelled`) |
