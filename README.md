@@ -337,7 +337,7 @@ Both test runs maintained a 0% failure rate under sustained load. Elevated p95/m
 
 ### 3.4 Benchmark on PostgreSQL 16
 
-The same harness was run against PostgreSQL 16 (earlier 25-endpoint run, before the grouped items endpoint was added). With 2,000 orders in the database, 23 of 25 endpoints have a p95 under 30 ms and 24 of 25 under 50 ms; the slowest is `POST batch rebalance` (p95 about 82 ms, median 22 ms). No endpoint issues N+1 queries: reads use at most 3 SQL queries at every data size. All 325 tests also pass on PostgreSQL, and CI runs them there.
+The same harness was run against PostgreSQL 16 (earlier 25-endpoint run, before the grouped items endpoint was added). With 2,000 orders in the database, 23 of 25 endpoints have a p95 under 30 ms and 24 of 25 under 50 ms; the slowest is `POST batch rebalance` (p95 about 82 ms, median 22 ms). No endpoint issues N+1 queries: reads use at most 3 SQL queries at every data size. All 361 tests also pass on PostgreSQL, and CI runs them there.
 
 ### 3.5 Production Feasibility and MVP Conclusion
 
